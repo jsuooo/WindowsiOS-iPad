@@ -669,7 +669,7 @@ struct SessionView: View {
                         .font(.footnote)
                 }
                 HStack(spacing: 10) {
-                    if !vm.isJITLive {
+                    if vm.bootFilesReady && !vm.isJITLive {
                         Button {
                             vm.requestStikDebugJIT()
                         } label: {
@@ -687,9 +687,13 @@ struct SessionView: View {
 
                     Button {
                         uiHaptic.impactOccurred()
-                        vm.startOrRetry()
+                        if vm.bootFilesReady {
+                            vm.startOrRetry()
+                        } else {
+                            vm.checkBootFiles()
+                        }
                     } label: {
-                        Text("BOOT WINDOWS 11")
+                        Text(vm.bootFilesReady ? "BOOT WINDOWS 11" : "CHECK BOOT FILES")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .tracking(1.1)
                             .foregroundStyle(Color(red: 0.04, green: 0.05, blue: 0.09))

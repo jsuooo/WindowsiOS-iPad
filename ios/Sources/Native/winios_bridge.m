@@ -324,7 +324,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (missing.count) {
         NSString *appName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"WindowsiOS";
         NSString *message = [NSString stringWithFormat:
-            @"In the Files app, add %@ to %@/Machines/Win11, then tap Boot Windows 11.",
+            @"In Files, add %@ to %@/Machines/Win11, then tap Check Boot Files.",
             [missing componentsJoinedByString:@", "], appName];
         _reportedMissingBootFiles = YES;
         if (![self.bootStatus isEqualToString:message]) [self reportBootStatus:message];

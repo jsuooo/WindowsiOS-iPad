@@ -17,6 +17,23 @@ make -j4 ios-lib
 
 준비 스크립트는 SHA-256을 확인한 UTM v5.0.9-2 IPA에서 iOS 그래픽 프레임워크 여섯 개를 추출합니다. Xcode는 프레임워크와 라이선스를 앱에 포함하고 앱과 같은 서명으로 프레임워크를 서명합니다. 프레임워크 준비 없이 빌드하면 기본 Metal 프레임버퍼로 실행됩니다. [UTM v5.0.9-2](https://github.com/utmapp/UTM/releases/tag/v5.0.9-2)
 
+## Windows PC에서 USB로 부팅 파일 확인 및 전송
+
+iPad에 앱을 설치한 상태에서 iPad를 잠금 해제하고, Windows PC에 USB로 연결한 다음 iPad의 컴퓨터 신뢰 요청을 승인합니다. Windows용 Apple Devices 또는 iTunes의 USB 드라이버가 필요합니다. PowerShell에서 저장소 루트로 이동해 확인합니다. [Apple의 컴퓨터 신뢰 안내](https://support.apple.com/109054)
+
+```powershell
+py -m pip install pymobiledevice3==11.77.5
+py scripts/sync_ipad_boot.py
+```
+
+부팅 파일이 준비된 PC에서 iPad의 앱을 닫고 다음 명령을 실행합니다. `--source-dir`은 `code.fd`, `vars.fd`, `windows11.hvsparse` 또는 `windows11.img`가 들어 있는 폴더입니다. 서명 과정에서 바뀐 번들 ID를 자동으로 찾지 못하면 `--bundle-id`로 지정할 수 있습니다.
+
+```powershell
+py scripts/sync_ipad_boot.py --source-dir .\work
+```
+
+스크립트는 iPad의 `Machines/Win11`에 빠진 파일만 복사합니다. Windows 디스크는 복사가 끝난 뒤 앱이 인식하는 이름으로 바뀝니다. 전송을 시작하기 전에 기존 파일을 확인하며, 같은 이름의 불완전한 파일이 있으면 파일 앱에서 옮긴 후 다시 실행합니다. iPad에서 **Check Boot Files**를 눌러 파일 목록을 갱신한 다음 **Boot Windows 11**을 누릅니다.
+
 ## Windows에서 그래픽 가속 확인
 
 1. `build/windows-directx/WindowsiOS-DirectX-ARM64.iso`를 iPad의 WindowsiOS 앱 `Shared` 폴더에 복사합니다. iPad에서 **Direct3D 11 (experimental)**을 켜고 Windows를 부팅합니다.
