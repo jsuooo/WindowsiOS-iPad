@@ -64,6 +64,7 @@ final class VMViewModel: ObservableObject {
     @Published var isDebuggerAttached: Bool = false
     @Published var isVMRunning: Bool = false
     @Published private(set) var isStarting: Bool = false
+    @Published private(set) var bootFilesReady = false
     @Published var isUnpacking: Bool = false
     @Published var unpackProgress: Double = 0
     @Published var jitStatusText: String = "Checking JIT..."
@@ -276,7 +277,7 @@ final class VMViewModel: ObservableObject {
             _ = b.tryAcquireJIT(true)
         }
         guard !b.isVMRunning && !b.isStarting && !b.isUnpacking else { return }
-        let bootFilesReady = b.refreshBootFilesStatus()
+        bootFilesReady = b.refreshBootFilesStatus()
         if b.isJITLive && !didAutoLaunchAttempt && bootFilesReady {
             didAutoLaunchAttempt = true
             b.prepareAndStart(with: nil)
@@ -285,11 +286,19 @@ final class VMViewModel: ObservableObject {
 
     func startOrRetry() {
         let bridge = WinIOSBridge.shared
+        guard checkBootFiles() else { return }
         bridge.prepareAndStart(with: nil)
         if bridge.isStarting || bridge.isUnpacking || bridge.isVMRunning {
             didAutoLaunchAttempt = true
         }
         syncFromBridge()
+    }
+
+    @discardableResult
+    func checkBootFiles() -> Bool {
+        bootFilesReady = WinIOSBridge.shared.refreshBootFilesStatus()
+        syncFromBridge()
+        return bootFilesReady
     }
 
     func waitForFirstFrame() async {
