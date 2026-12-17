@@ -43,14 +43,15 @@ void hv_pstate_set(HvCpu *cpu, uint64_t spsr) {
 }
 
 void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set_far, uint64_t ret) {
-    if (type == HV_EXC_SYNC) cpu->m->stats.exceptions++;
-    else cpu->m->stats.interrupts++;
+    if (cpu->m->stats_interval) {
+        if (type == HV_EXC_SYNC) cpu->m->stats.exceptions++;
+        else cpu->m->stats.interrupts++;
+    }
     uint64_t spsr = hv_pstate_get(cpu);
     {
-        HvStats *st = &cpu->m->stats;
-        uint32_t k = st->nelchg++ & 15;
-        st->elchg[k].from = ret, st->elchg[k].spsr = spsr, st->elchg[k].kind = (uint32_t)type, st->elchg[k].el = cpu->el;
-        st->elchg[k].to = esr;
+        uint32_t k = cpu->nelchg++ & 15;
+        cpu->elchg[k].from = ret, cpu->elchg[k].spsr = spsr, cpu->elchg[k].kind = (uint32_t)type, cpu->elchg[k].el = cpu->el;
+        cpu->elchg[k].to = esr;
     }
     if (cpu->m->trace || cpu->m->log >= 2)
         fprintf(stderr, "exception type %d esr %08x far %llx from pc %llx el%u\n", type, esr, (unsigned long long)far,
@@ -111,12 +112,9 @@ void hv_raise_abort(HvCpu *cpu, int insn, uint64_t va, uint32_t fsc, int wnr, in
 }
 
 void hv_eret(HvCpu *cpu) {
-    if (cpu->m) {
-        HvStats *st = &cpu->m->stats;
-        uint32_t k = st->nelchg++ & 15;
-        st->elchg[k].from = cpu->pc, st->elchg[k].to = cpu->elr_el1, st->elchg[k].spsr = cpu->spsr_el1;
-        st->elchg[k].kind = 9, st->elchg[k].el = cpu->el;
-    }
+    uint32_t k = cpu->nelchg++ & 15;
+    cpu->elchg[k].from = cpu->pc, cpu->elchg[k].to = cpu->elr_el1, cpu->elchg[k].spsr = cpu->spsr_el1;
+    cpu->elchg[k].kind = 9, cpu->elchg[k].el = cpu->el;
     cpu->pc = cpu->elr_el1;
     hv_pstate_set(cpu, cpu->spsr_el1);
     cpu->excl_addr = ~0ull;

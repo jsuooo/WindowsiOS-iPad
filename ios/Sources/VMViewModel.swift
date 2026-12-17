@@ -74,6 +74,9 @@ final class VMViewModel: ObservableObject {
     @Published private(set) var firstFrameDelayed = false
     @Published var availableMemoryMB: UInt64 = 0
     @Published private(set) var runningGuestMemoryMB: UInt64 = 0
+    @Published var guestCPUCount = WinIOSBridge.shared.guestCPUCount {
+        didSet { WinIOSBridge.shared.guestCPUCount = guestCPUCount }
+    }
     @Published var guestMemoryMB = WinIOSBridge.shared.guestMemoryMB {
         didSet { WinIOSBridge.shared.guestMemoryMB = guestMemoryMB }
     }

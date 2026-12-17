@@ -83,7 +83,11 @@ NVME_TEST_SRC = tests/test_windows_nvme.c devices/nvme.c devices/pcie.c
 $(B)/test_windows_nvme: $(NVME_TEST_SRC) devices/*.h core/*.h host/disk.h | $(B)
 	$(CC) $(CFLAGS) -std=gnu11 -pthread $(NVME_TEST_SRC) -o $@
 
-test-ipad: $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme
+$(B)/test_windows_cpu: tests/test_windows_cpu.c core/mmu.c core/*.h host/jit_region.h windows/guest_cpu.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 tests/test_windows_cpu.c core/mmu.c -o $@
+
+test-ipad: $(B)/test_windows_cpu $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme
+	$(B)/test_windows_cpu
 	$(B)/test_windows_gpu
 	$(B)/test_windows_ram_mapping
 	$(B)/test_windows_nvme

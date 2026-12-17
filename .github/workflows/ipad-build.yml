@@ -3,6 +3,8 @@ name: Build WindowsiOS for iPad
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       runner:
@@ -27,8 +29,14 @@ jobs:
       - name: Select Xcode 26 on the Intel runner
         if: runner.arch == 'X64'
         run: echo 'DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer' >> "$GITHUB_ENV"
-      - name: Verify VirtIO GPU and RAM mapping
+      - name: Test CPU, graphics, RAM and NVMe
         run: make test-ipad
+      - name: Check the Metal compiler
+        run: |
+          if ! xcrun --sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk iphoneos metal --version
+          fi
       - name: Install build tools
         run: |
           tools="$RUNNER_TEMP/windowsios-tools"
@@ -100,6 +108,7 @@ jobs:
           test -x "$app/WindowsiOS"
           test "$(xcrun lipo -archs "$app/WindowsiOS")" = arm64
           test -s "$app/Frameworks/dxmt-native.framework/dxmt-native"
+          test -s "$app/default.metallib"
           stage="$(mktemp -d "$RUNNER_TEMP/winios-ipa.XXXXXX")"
           mkdir -p "$stage/Payload" dist
           ditto "$app" "$stage/Payload/WindowsiOS.app"

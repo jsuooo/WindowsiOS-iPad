@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static HvMachine machine;
 static HvCpu cpus[2];
@@ -83,7 +84,7 @@ typedef struct {
     uint32_t ctx, ring;
     uint64_t token;
     unsigned submitted, unrefs, resets, destroyed, released;
-    unsigned readbacks, polls;
+    unsigned readbacks, polls, texture_requests;
     int delayed, force_readback;
 } Fake;
 static Fake fake;
@@ -193,7 +194,11 @@ static int transfer(void *p, uint32_t id, uint32_t ctx, int read, uint32_t level
 static void *texture(void *p, uint32_t id, uint32_t w, uint32_t h, uint32_t fmt, uint32_t stride,
                      uint32_t off) {
     Fake *f = p;
-    assert((id == 8 || id == 10) && w == 64 && h == 64 && fmt == 1 && stride == 256 && off == 0);
+    assert((id == 8 || id == 10) && fmt == 1 && stride == 256);
+    f->texture_requests++;
+    if (id == 8 && w == 32 && h == 32 && off == 2 * stride + 3 * 4)
+        return NULL; /* An unaligned crop uses the mapped resource. */
+    assert(w == 64 && h == 64 && off == 0);
     return f->force_readback ? NULL : f;
 }
 static int readback(void *p, uint32_t id, uint32_t w, uint32_t h, uint32_t stride, void *dst) {
@@ -296,10 +301,129 @@ static void make_blob(HvVirtioGpu *g, unsigned id) {
     w64(request + 48, 65536);
     ok(g, 56);
 }
+static void test_resource_index(HvVirtioGpu *g, Window *high) {
+    const unsigned first_id = 0x10000, stride = 1025, count = 1021;
+    clock_t start = clock();
+    begin(0x101, 0);
+    w32(request + 28, 1);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    for (unsigned i = 0; i < count; i++) {
+        w32(request + 24, first_id + i * stride);
+        ok(g, 40);
+    }
+    clock_t creation = clock() - start;
+
+    const unsigned blobs[] = {21, 22, 23};
+    const uint64_t offsets[] = {3 * 65536, 0, 65536};
+    for (unsigned i = 0; i < 3; i++) {
+        make_blob(g, blobs[i]);
+        begin(0x208, 0);
+        w32(request + 24, blobs[i]);
+        w64(request + 32, offsets[i]);
+        send(g, 0, 40, 4096);
+        assert(r32(reply()) == 0x1106);
+        high->write(high->cookie, offsets[i] + 4, blobs[i], 4);
+    }
+    unsigned reads = getenv("HV_BENCH_GPU") ? 300000 : 90;
+    start = clock();
+    for (unsigned i = 0; i < reads; i++) {
+        unsigned j = i % 3;
+        assert(high->read(high->cookie, offsets[j] + 4, 4) == blobs[j]);
+    }
+    clock_t elapsed = clock() - start;
+    assert(!high->read(high->cookie, 2 * 65536, 4));
+    assert(!high->read(high->cookie, 65536 - 2, 4)); /* crosses two mappings */
+
+    begin(0x101, 0);
+    w32(request + 24, first_id + count * stride);
+    w32(request + 28, 1);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    send(g, 0, 40, 4096);
+    assert(r32(reply()) == 0x1201);
+    w32(request + 24, first_id);
+    send(g, 0, 40, 4096);
+    assert(r32(reply()) == 0x1205);
+
+    begin(0x102, 0);
+    for (unsigned i = 0; i < 3; i++) {
+        w32(request + 24, blobs[i]);
+        ok(g, 32);
+        assert(!high->read(high->cookie, offsets[i] + 4, 4));
+    }
+    for (unsigned i = 0; i < count; i++) {
+        w32(request + 24, first_id + i * stride);
+        ok(g, 32);
+    }
+    if (getenv("HV_BENCH_GPU"))
+        printf("%u GPU resources created: %.3f ms, %u alternating BAR reads: %.3f ms\n",
+               count, 1000.0 * creation / CLOCKS_PER_SEC, reads, 1000.0 * elapsed / CLOCKS_PER_SEC);
+}
+
 static void *finish_thread(void *p) {
     Fake *f = p;
     f->done(f->cookie, f->ctx, f->ring, f->token);
     return NULL;
+}
+
+static void test_fence_burst(HvVirtioGpu *g) {
+    const unsigned count = 512;
+    uint64_t tokens[512];
+    HvVirtioGpuStats stats;
+    fake.delayed = 1;
+    begin(0x104, 0);
+    w32(request + 32, 64);
+    w32(request + 36, 64);
+    w32(request + 40, 8);
+    const unsigned rounds = getenv("HV_BENCH_GPU") ? 100 : 1;
+    clock_t callback_time = 0, retire_time = 0;
+    for (unsigned round = 0; round < rounds; round++) {
+        for (unsigned i = 0; i < count; i++) {
+            ok(g, 48);
+            tokens[i] = fake.token;
+        }
+        hv_virtio_gpu_get_stats(g, &stats);
+        assert(stats.pending_fences == count);
+        clock_t start = clock();
+        /* Out-of-order, duplicate, wrong-ring and stale notifications. */
+        fake.done(fake.cookie, fake.ctx, fake.ring + 1, tokens[count - 1]);
+        for (unsigned i = count; i > 0; i--)
+            fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i - 1]);
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[0]);
+        callback_time += clock() - start;
+        start = clock();
+        poll_device(g);
+        retire_time += clock() - start;
+        hv_virtio_gpu_get_stats(g, &stats);
+        assert(!stats.pending_fences && stats.scanout_ready);
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[count - 1]);
+        assert(!hv_virtio_gpu_has_work(g));
+    }
+    /* Retire alternating entries, then append behind the remaining tail. */
+    for (unsigned i = 0; i < count; i++) {
+        ok(g, 48);
+        tokens[i] = fake.token;
+    }
+    for (unsigned i = 1; i < count; i += 2)
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i]);
+    poll_device(g);
+    hv_virtio_gpu_get_stats(g, &stats);
+    assert(stats.pending_fences == count / 2);
+    for (unsigned i = 1; i < count; i += 2) {
+        ok(g, 48);
+        tokens[i] = fake.token;
+    }
+    for (unsigned i = count; i > 0; i--)
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i - 1]);
+    poll_device(g);
+    hv_virtio_gpu_get_stats(g, &stats);
+    assert(!stats.pending_fences && stats.scanout_ready);
+    fake.delayed = 0;
+    if (getenv("HV_BENCH_GPU"))
+        printf("%u rounds of %u GPU fence callbacks: %.3f ms, retirement: %.3f ms\n",
+               rounds, count, 1000.0 * callback_time / CLOCKS_PER_SEC,
+               1000.0 * retire_time / CLOCKS_PER_SEC);
 }
 int main(void) {
     hv_self = machine.cpu = &cpus[0];
@@ -377,6 +501,7 @@ int main(void) {
     w32(request + 28, 7);
     memcpy(request + 32, "test", 4);
     ok(g, 96);
+    test_resource_index(g, &windows[2]);
     make_blob(g, 8);
     make_blob(g, 9);
     begin(0x208, 0);
@@ -462,6 +587,7 @@ int main(void) {
     assert(frame_revision == first_frame + 1 && used(0) == before + 1);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
     fake.delayed = 0;
+    test_fence_burst(g);
     uint8_t pixels[64 * 64 * 4];
     assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256));
     assert(r32(pixels + 36) == 0x7cab391e);
@@ -476,6 +602,32 @@ int main(void) {
     WinRamfb changed = frame;
     changed.width++;
     assert(!hv_virtio_gpu_frame_blit(g, &changed, pixels, sizeof pixels, 256));
+
+    /* A desktop mode change can use only part of a padded backing surface. */
+    begin(0x10d, 0);
+    w32(request + 24, 3);
+    w32(request + 28, 2);
+    w32(request + 32, 32);
+    w32(request + 36, 32);
+    w32(request + 44, 8);
+    w32(request + 48, 64);
+    w32(request + 52, 64);
+    w32(request + 56, 1);
+    w32(request + 64, 256);
+    memset(fake.blob[8] + 2 * 256 + 3 * 4, 0x7e, 32 * 4);
+    ok(g, 96);
+    WinRamfb crop;
+    assert(hv_virtio_gpu_frame_info(g, &crop) == 1 && crop.width == 32 && crop.height == 32 &&
+           hv_virtio_gpu_frame_blit(g, &crop, pixels, sizeof pixels, 128) && pixels[0] == 0x7e);
+    unsigned texture_requests = fake.texture_requests;
+    ok(g, 96);
+    assert(hv_virtio_gpu_frame_info(g, &crop) == 1 && fake.texture_requests == texture_requests);
+    w32(request + 24, 33);
+    send(g, 0, 96, 4096);
+    assert(r32(reply()) == 0x1205 && hv_virtio_gpu_frame_info(g, &crop) == 1 && crop.width == 32);
+    hv_virtio_gpu_get_stats(g, &gpu_stats);
+    assert(gpu_stats.last_failed_command == 0x10d && gpu_stats.last_error == 0x1205 &&
+           gpu_stats.scanout == 8 && gpu_stats.scanout_ready);
     begin(0x102, 0);
     w32(request + 24, 8);
     ok(g, 32);
@@ -487,13 +639,16 @@ int main(void) {
     w32(request + 32, 64);
     w32(request + 36, 64);
     ok(g, 40);
-    memset(ram + 0x40000, 0x96, sizeof pixels);
     begin(0x106, 0);
     w32(request + 24, 2);
-    w32(request + 28, 1);
-    w64(request + 32, WINVIRT_RAM_PA + 0x40000);
-    w32(request + 40, sizeof pixels);
-    ok(g, 48);
+    w32(request + 28, 4);
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned addr = 0x40000 + i * 0x4000;
+        memset(ram + addr, 0x96, 4096);
+        w64(request + 32 + 16 * i, WINVIRT_RAM_PA + addr);
+        w32(request + 40 + 16 * i, 4096);
+    }
+    ok(g, 96);
     begin(0x105, 0);
     w32(request + 32, 64);
     w32(request + 36, 64);
@@ -506,6 +661,52 @@ int main(void) {
     ok(g, 48);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 &&
            hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && pixels[0] == 0x96);
+    for (unsigned i = 0; i < sizeof pixels; i++) assert(pixels[i] == 0x96);
+
+    uint64_t uploaded;
+    hv_virtio_gpu_revisions(g, &uploaded, &cursor_revision);
+    /* At x=62 both rows are partially copied and the source skips to the
+       next noncontiguous backing span between them. */
+    memset(ram + 0x40ff8, 0x74, 8);
+    memset(ram + 0x440f8, 0x25, 8);
+    begin(0x105, 0);
+    w32(request + 24, 62);
+    w32(request + 28, 15);
+    w32(request + 32, 2);
+    w32(request + 36, 2);
+    w64(request + 40, 4088);
+    w32(request + 48, 2);
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[15 * 512 + 248] == 0x74 && aligned_pixels[16 * 512 + 248] == 0x25);
+    assert(aligned_pixels[15 * 512 + 247] == 0xa5 && aligned_pixels[15 * 512 + 256] == 0xa5);
+    assert(aligned_pixels[17 * 512 + 248] == 0xa5);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == uploaded + 1);
+    w64(request + 40, sizeof pixels - 8);
+    send(g, 0, 56, 4096);
+    assert(r32(reply()) == 0x1205);
+    assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && pixels[4088] == 0x74);
+
+    /* Multiple unseen updates are combined; an upload that is too far behind
+       falls back to the full frame, including unchanged pixels. */
+    begin(0x105, 0);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    w32(request + 48, 2);
+    ram[0x40000] = 0x39;
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[0] == 0x39 && aligned_pixels[16 * 512 + 248] == 0x25);
+    assert(aligned_pixels[17 * 512] == 0xa5);
+    for (unsigned i = 0; i < 16; i++) ok(g, 56);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[17 * 512] == 0x96);
     begin(0x300, 0);
     w32(request + 28, 45);
     w32(request + 32, 66);
@@ -518,16 +719,45 @@ int main(void) {
            position[1] == 66 && position[2] == 3 && position[3] == 4);
     uint64_t base_frame, base_cursor;
     hv_virtio_gpu_revisions(g, &base_frame, &base_cursor);
+    uint64_t cursor_image = hv_virtio_gpu_cursor_image_revision(g);
     begin(0x301, 0);
     w32(request + 28, 100);
     w32(request + 32, 200);
     send(g, 1, 56, 0);
     assert(hv_virtio_gpu_cursor(g, pixels, sizeof pixels, position) && position[0] == 100);
+    assert(hv_virtio_gpu_cursor(g, NULL, 0, position) && position[1] == 200);
+    assert(hv_virtio_gpu_cursor_image_revision(g) == cursor_image);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
     assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
     send(g, 1, 56, 0);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
     assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
+
+    /* A crop translates resource-space damage into scanout coordinates. */
+    begin(0x103, 0);
+    w32(request + 24, 8);
+    w32(request + 28, 8);
+    w32(request + 32, 32);
+    w32(request + 36, 32);
+    w32(request + 44, 2);
+    ok(g, 48);
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1 && frame.width == 32 && frame.height == 32);
+    hv_virtio_gpu_revisions(g, &uploaded, &cursor_revision);
+    begin(0x105, 0);
+    w32(request + 24, 6);
+    w32(request + 28, 7);
+    w32(request + 32, 4);
+    w32(request + 36, 2);
+    w64(request + 40, 7 * 256 + 6 * 4);
+    w32(request + 48, 2);
+    memset(ram + 0x40000 + 8 * 256 + 6 * 4, 0x51, 16);
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[0] == 0x51 && aligned_pixels[7] == 0x51 && aligned_pixels[8] == 0xa5);
+    assert(aligned_pixels[512] == 0xa5);
+
     /* Windows' GDI path uses a typed 3D resource and a VirGL shadow context. */
     begin(0x200, 4);
     w32(request + 24, 4);
@@ -568,6 +798,13 @@ int main(void) {
     ok(g, 48);
     assert(fake.readbacks == 2 && hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) &&
            pixels[0] == 0x91);
+    /* Multiple desktop refreshes in one GPU poll share a single readback. */
+    before = used(0);
+    queue_request(0, 48, 4096);
+    queue_request(0, 48, 4096);
+    kick(0);
+    poll_device(g);
+    assert(used(0) == before + 2 && fake.readbacks == 3);
     begin(0x209, 0);
     w32(request + 24, 9);
     ok(g, 32);
@@ -605,7 +842,7 @@ int main(void) {
     poll_device(g);
     assert(!hv_virtio_gpu_frame_info(g, &frame));
     hv_virtio_gpu_destroy(g);
-    assert(fake.destroyed == 1 && fake.unrefs == 3 && dma_writes > 0);
+    assert(fake.destroyed == 1 && fake.unrefs == 6 && dma_writes > 0);
     free(bus);
     puts("PASS: VirtIO/PCI transport, idle polling, wakeups, Neptune capset, blob aperture/bounds, "
          "asynchronous fences, padded scanout, cursor, reset and teardown");

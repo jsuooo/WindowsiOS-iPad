@@ -45,6 +45,7 @@ static _Atomic(HvFbDisplay *) display_fb;
 static uint32_t display_width, display_height;
 
 static void (*exit_cb)(int reason);
+enum { WINVM_CPU_START_FAILED = -2 };
 
 int hv_winvm_share_up(void) { return share_on; }
 HvMachine *hv_winvm_machine(void) { return &m; }
@@ -52,6 +53,7 @@ HvWinVirt *hv_winvm_board(void) { return &board; }
 
 const char *hv_winvm_reason_name(int r) {
     switch (r) {
+    case WINVM_CPU_START_FAILED: return "could not start a CPU thread. Select fewer vCPUs and retry";
     case -1: return "guest RAM storage writeback failed";
     case HV_EXIT_HALT: return "halt";
     case HV_EXIT_WFI: return "wfi with nothing to wake it";
@@ -259,8 +261,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         d0_ptr = &disk0;
     }
     if (c->disk1 && *c->disk1) {
-        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0) {
-            error = "Cannot open secondary/installer disk image.";
+        if (hv_disk_open(&disk1, c->disk1, 0, !c->disk1_writable) != 0) {
+            error = "Cannot open secondary NVMe disk image.";
             goto failed;
         }
         d1_ptr = &disk1;
@@ -268,7 +270,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
 
     size_t jit = c->jit_bytes ? c->jit_bytes : ((size_t)768 << 20);
     machine_started = 1;
-    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
+    ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
+    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit, ncpus) : hv_machine_init(&m, jit);
     if (r != 0) {
         error = "Cannot initialize ARM64 JIT region (is JIT active?).";
         goto failed;
@@ -282,7 +285,6 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     m.log = c->log;
     m.stats_interval = c->stats_interval;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1;
-    ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK") != NULL;
 
     static const uint8_t mac[6] = {0x02, 0x57, 0x49, 0x4e, 0x00, 0x01};
@@ -374,14 +376,21 @@ static void *secondary_thread(void *arg) {
     return NULL;
 }
 
-static void spawn_secondaries(void) {
+static int spawn_secondaries(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     for (int i = 1; i < ncpus; i++) {
-        pthread_create(&sec_threads[i], &attr, secondary_thread, &cpus[i]);
+        int error = pthread_create(&sec_threads[i], &attr, secondary_thread, &cpus[i]);
+        if (error) {
+            sec_threads[i] = 0;
+            fprintf(stderr, "winvm: cannot start vCPU %d: %s\n", i, strerror(error));
+            pthread_attr_destroy(&attr);
+            return WINVM_CPU_START_FAILED;
+        }
     }
     pthread_attr_destroy(&attr);
+    return 0;
 }
 
 static void join_secondaries(void) {
@@ -401,12 +410,19 @@ static void join_secondaries(void) {
 void hv_winvm_flush_disks(void) {
     os_unfair_lock_lock(&disk_lock);
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
+    if (disk1.fd >= 0 && !disk1.readonly) hv_disk_sync(&disk1);
     os_unfair_lock_unlock(&disk_lock);
 }
 
 int hv_winvm_run_cpu0(void) {
     prepare_cpu_thread();
     for (;;) {
+        /* PSCI CPU_ON waits for each advertised secondary to park. Never
+           start the guest if a requested thread could not be created. */
+        if (spawn_secondaries() != 0) {
+            join_secondaries();
+            return WINVM_CPU_START_FAILED;
+        }
         int r = hv_run(&cpus[0]);
         hv_winvm_flush_disks();
         /* PSCI SYSTEM_RESET sets halted == 2: perform warm reboot without tearing down RAM/JIT! */
@@ -448,7 +464,6 @@ int hv_winvm_run_cpu0(void) {
             }
             hv_winvirt_reset_cpu(&board);
             m.flush_pending = 1;
-            spawn_secondaries();
             continue;
         }
         return r;
@@ -505,7 +520,6 @@ static void *cpu0_thread(void *unused) {
 
 void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
     exit_cb = on_exit;
-    spawn_secondaries();
     if (pthread_create(&kicker, NULL, kicker_thread, NULL) != 0) kicker = 0;
     if (managed_ram.file_backed && pthread_create(&ram_writer, NULL, ram_writer_thread, NULL) != 0) {
         ram_writer = 0;
@@ -519,7 +533,7 @@ void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
         int started = pthread_create(&ct, &attr, cpu0_thread, NULL);
         pthread_attr_destroy(&attr);
         if (started == 0) pthread_detach(ct);
-        else finish_cpu0(HV_EXIT_UNSUPPORTED);
+        else finish_cpu0(WINVM_CPU_START_FAILED);
     } else if (kicker) {
         pthread_detach(kicker);
         kicker = 0;
@@ -587,16 +601,16 @@ void hv_winvm_send_ctrl_alt_del(void) {
 }
 
 void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
-    os_unfair_lock_lock(&control_lock);
+    /* A diagnostic sample must not wait for a guest USB transfer or block UI updates. */
+    if (kbd_ready) *kbd_ready = 0;
+    if (tab_ready) *tab_ready = 0;
+    if (delivered) *delivered = 0;
+    if (!os_unfair_lock_trylock(&control_lock)) return;
     HvXhci *x = guest_active ? board.usb : NULL;
-    if (!x) {
-        if (kbd_ready) *kbd_ready = 0;
-        if (tab_ready) *tab_ready = 0;
-        if (delivered) *delivered = 0;
+    if (!x || pthread_mutex_trylock(&x->mu) != 0) {
         os_unfair_lock_unlock(&control_lock);
         return;
     }
-    pthread_mutex_lock(&x->mu);
     int ks = x->kbd_slot;
     int ts = x->tab_slot;
     if (kbd_ready) *kbd_ready = (ks >= 1 && ks <= HV_XHCI_SLOTS && x->slots[ks].ep_running[3]) ? 1 : 0;
@@ -612,6 +626,6 @@ void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
     if (jit_used_bytes) *jit_used_bytes = guest_active ? (uint64_t)m.jit.used * 4ull : 0;
     if (jit_cap_bytes) *jit_cap_bytes = guest_active ? (uint64_t)m.jit.capacity * 4ull : 0;
     if (jit_full_flushes) *jit_full_flushes = guest_active ? m.stats.flush_full : 0;
-    if (wfi_ticks) *wfi_ticks = guest_active ? m.stats.wfi_ticks : 0;
+    if (wfi_ticks) *wfi_ticks = guest_active ? __atomic_load_n(&m.stats.wfi_ticks, __ATOMIC_RELAXED) : 0;
     os_unfair_lock_unlock(&control_lock);
 }

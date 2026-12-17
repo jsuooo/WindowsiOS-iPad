@@ -4,6 +4,7 @@ import UIKit
 
 struct SessionView: View {
     @ObservedObject var vm: VMViewModel
+    @AppStorage("winios.nativeDisplayResolution") private var nativeDisplayResolution = false
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil }
 
@@ -35,14 +36,21 @@ struct SessionView: View {
                 .accessibilityHidden(!vm.isVMRunning)
 
                 if !vm.isVMRunning {
-                    surfaceHeroBootOverlay(laptopActive: laptopActive)
-                        .padding(20)
-                        .frame(
-                            maxWidth: .infinity,
-                            maxHeight: laptopActive ? size.height * 0.50 : .infinity,
-                            alignment: .center
-                        )
-                        .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
+                    ViewThatFits(in: .vertical) {
+                        surfaceHeroBootOverlay(laptopActive: laptopActive)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            surfaceHeroBootOverlay(laptopActive: laptopActive)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(20)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: laptopActive ? size.height * 0.50 : .infinity,
+                        alignment: .center
+                    )
+                    .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
                 } else if vm.controlBarVisible && vm.presentedFrames == 0 {
                     VStack(spacing: 8) {
                         ProgressView("Waiting for the Windows display…")
@@ -152,6 +160,7 @@ struct SessionView: View {
                         rightClickArmed: $vm.rightClickArmed,
                         keyboardVisible: .constant(false),
                         hardwareInputEnabled: hardwareInputEnabled,
+                        nativeDisplayResolution: nativeDisplayResolution,
                         onThreeFingerTap: {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                 vm.enterFullScreen()
@@ -322,6 +331,7 @@ struct SessionView: View {
                 rightClickArmed: $vm.rightClickArmed,
                 keyboardVisible: $vm.systemKeyboardVisible,
                 hardwareInputEnabled: hardwareInputEnabled,
+                nativeDisplayResolution: nativeDisplayResolution,
                 onControlsShortcut: { vm.controlBarVisible = true },
                 onThreeFingerTap: {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
@@ -539,8 +549,19 @@ struct SessionView: View {
                     vm.rightClickArmed.toggle()
                 }
 
-                studioPillItem(icon: "waveform.path.ecg", label: "Task Mgr") {
-                    WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe1)], key: 0x29)
+                Menu {
+                    Button("Windows Task Manager", systemImage: "waveform.path.ecg", action: openTaskManager)
+                    Button("Windows Security Screen", systemImage: "lock.shield") {
+                        WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe2)], key: 0x4c)
+                    }
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        Toggle("Native iPad Resolution", isOn: $nativeDisplayResolution)
+                    }
+                } label: {
+                    Label("Display & Recovery", systemImage: "display")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
                 }
 
                 studioPillItem(icon: "power", label: "") {
@@ -568,6 +589,10 @@ struct SessionView: View {
             )
             .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
         }
+    }
+
+    private func openTaskManager() {
+        WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe1)], key: 0x29)
     }
 
     private func studioPillItem(
@@ -654,7 +679,7 @@ struct SessionView: View {
 
             if !vm.isUnpacking && !vm.isStarting {
                 if UIDevice.current.userInterfaceIdiom == .pad {
-                    guestMemoryControls
+                    guestHardwareControls
                 }
                 if vm.direct3DRuntimeInstalled {
                     Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
@@ -722,12 +747,18 @@ struct SessionView: View {
         .shadow(color: .black.opacity(0.70), radius: 24, x: 0, y: 10)
     }
 
-    private var guestMemoryControls: some View {
+    private var guestHardwareControls: some View {
         let guestGiB = Double(vm.guestMemoryMB) / 1024
         let size = guestGiB.formatted(.number.precision(.fractionLength(0...2)))
         let minimum = Double(WinIOSBridge.minimumGuestMemoryMB)
         let maximum = Double(WinIOSBridge.maximumGuestMemoryMB)
         return VStack(spacing: 8) {
+            Stepper(value: $vm.guestCPUCount, in: 2...WinIOSBridge.maximumGuestCPUCount) {
+                Text("Guest CPU · \(vm.guestCPUCount) vCPUs")
+                    .font(.footnote.monospacedDigit())
+            }
+            .accessibilityLabel("Guest CPU count")
+            .accessibilityValue("\(vm.guestCPUCount) virtual CPUs")
             Text("Guest RAM · \(size) GiB")
                 .font(.footnote.monospacedDigit())
             Slider(

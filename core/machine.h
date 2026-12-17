@@ -10,6 +10,8 @@
 #include "cpu.h"
 #include "jit_region.h"
 
+#define HV_MAX_CPUS 8
+
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
 typedef struct HvRam {
@@ -23,7 +25,7 @@ typedef struct HvRam {
        16 bits each) that mapped the page writable, or HV_WHINT_MANY when there
        were more. When the page becomes code only those are dropped, not a whole
        TLB scanned. */
-    uint64_t *whint;
+    uint64_t *whint[HV_MAX_CPUS]; /* separate arrays so vCPUs don't write the same cache line */
 } HvRam;
 
 typedef struct HvMmio {
@@ -98,10 +100,6 @@ typedef struct HvStats {
     uint64_t reset_why[8];    /* cache drops: full flush, TLBI by ASID, TLBI user VA, TLBI kernel VA, code change, user VA in every ASID (whole user half), keyed filter full, big user range */
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
-    uint64_t recent[16];      /* debugging: the last blocks the dispatcher entered (pc | el) */
-    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
-    uint32_t nelchg;
-    uint64_t nrecent;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
@@ -109,11 +107,6 @@ typedef struct HvStats {
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
 
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-#define HV_MAX_CPUS 4
-#else
-#define HV_MAX_CPUS 8
-#endif
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
@@ -153,6 +146,7 @@ typedef struct HvPerCpu {
        so unmapping a big range of one address space drops only its code pages'
        entries instead of the whole address space's. Emptied with the user half. */
     uint64_t *ucode;
+    uint64_t ucode_floor; /* keys <= this belong to previous, now invalid user ids */
     uint32_t ucode_count;
     /* Per user id: which 32 MB chunks of its VA (hashed into 256) have cached
        targets, so a TLBI for a big range elsewhere (data, nearly always) drops nothing. */
@@ -246,6 +240,7 @@ typedef struct HvMachine {
     uint32_t nslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
+    int cpu_capacity;          /* allocated translation tables and write hints */
     int ncpus;
     HvPerCpu percpu[HV_MAX_CPUS];
     /* With more than one CPU, only the holder of this runs guest code (a fair
@@ -282,7 +277,7 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
-int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
+int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes, int cpu_capacity);
 void hv_machine_free(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,

@@ -479,9 +479,10 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     put(e, LDR_X(0, 28, 0));
 }
 
-/* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
+/* d = n + imm for |imm| < 2^24. ADD/SUB immediate can also read or write SP.
+   MOV via ORR would treat register 31 as XZR. */
 static void put_add_imm(Emit *e, int d, int n, int64_t imm) {
-    if (imm == 0) {
+    if (imm == 0 && (d == n || (d != 31 && n != 31))) {
         if (d != n) put(e, MOV_X(d, n));
         return;
     }
@@ -1064,10 +1065,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
         /* The whole range: A = base + lo, then the usual check for hi - lo bytes. */
         int64_t lo = grp->lo, len = grp->hi - grp->lo;
         int ch = A; /* the register the check reads: base + lo */
-        if (op.rn == 31) {
-            if (lo) put_add_imm(e, A, 31, lo); /* ADD/SUB (immediate) read SP as register 31 */
-            else put(e, ADD_SP_TO(A));
-        } else if (lo) {
+        if (op.rn == 31 || lo) {
             put_add_imm(e, A, op.rn, lo);
         } else {
             ch = op.rn;
@@ -1101,8 +1099,10 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
     } else if (literal) {
         put_lit(e, A, pc + op.imm);
     } else {
-        if (base_stolen) {
-            put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+        /* ADD immediate and ADD extended accept SP directly. Keep writeback
+           after the access so a fault still observes the original guest SP. */
+        if (base_stolen && !sp_base) {
+            put(e, LDR_X(A, 28, slot_of(op.rn)));
             base = A;
         }
         switch (op.mode) {
@@ -1120,7 +1120,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
             break;
         }
         default:
-            if (!direct && base != A) put(e, MOV_X(A, base));
+            if (!direct && base != A) put_add_imm(e, A, base, 0);
             break;
         }
     }
@@ -1152,9 +1152,8 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(host_align ? 1u << 10 : 0) |
                                    (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path; without it
-                        (HV_RECHECK=0, the default) such an access takes the refill, which sends it to the helper. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                     /* For exactly 16 bytes the initial tag check is already exact. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !host_align && op.bytes < HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
@@ -1871,8 +1870,7 @@ static void emit_ool(Emit *e) {
             put(e, SUB_X(o->u, o->addr, o->u));
             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
-            put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
-            put(e, B_OP);
+            put(e, CBZ_X(o->u)); /* hot and cold halves share the same 1 MiB chunk */
             plink(e, e->n - 1, 1, o->at + 1, 0);
         }
         if (o->kind == OOL_GROUP) {

@@ -9,9 +9,12 @@
 
 #define RAM_BASE UINT64_C(0x40000000)
 static uint8_t memory[64u << 10];
+static uint8_t code_pages[sizeof memory / (1 << HV_TLB_PAGE_BITS)];
 static uint8_t image[1u << 20];
 static unsigned writes;
 static const void *last_write_source;
+static int read_spans, write_spans, dma_writes;
+static uint64_t dma_bytes;
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
     return pa - m->ram[0].pa < m->ram[0].size ? &m->ram[0] : NULL;
@@ -37,11 +40,36 @@ int hv_disk_read(HvDisk *disk, uint64_t off, void *buf, uint64_t len) {
     return 0;
 }
 
+int hv_disk_readv(HvDisk *disk, uint64_t off, struct iovec *spans, int count) {
+    read_spans = count;
+    for (int i = 0; i < count; i++) {
+        hv_disk_read(disk, off, spans[i].iov_base, spans[i].iov_len);
+        off += spans[i].iov_len;
+    }
+    return 0;
+}
+
+void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
+    HvRam *ram = hv_ram_lookup(m, pa);
+    assert(ram && len <= ram->size - (pa - ram->pa));
+    dma_writes++;
+    dma_bytes += len;
+}
+
 int hv_disk_write(HvDisk *disk, uint64_t off, const void *buf, uint64_t len) {
     assert(off <= disk->size && len <= disk->size - off);
     writes++;
     last_write_source = buf;
     memcpy(image + off, buf, len);
+    return 0;
+}
+
+int hv_disk_writev(HvDisk *disk, uint64_t off, struct iovec *spans, int count) {
+    write_spans = count;
+    for (int i = 0; i < count; i++) {
+        hv_disk_write(disk, off, spans[i].iov_base, spans[i].iov_len);
+        off += spans[i].iov_len;
+    }
     return 0;
 }
 
@@ -81,7 +109,7 @@ static unsigned submit(HvNvme *nv, uint8_t opcode, uint64_t lba, uint32_t bytes,
 
 int main(void) {
     static HvMachine machine;
-    machine.ram[0] = (HvRam){.pa = RAM_BASE, .size = sizeof memory, .host = memory};
+    machine.ram[0] = (HvRam){.pa = RAM_BASE, .size = sizeof memory, .host = memory, .code_pages = code_pages};
     HvPcie bus = {0};
     HvDisk disk = {.size = sizeof image};
     HvNvme *nv = hv_nvme_create(&machine, &bus, &disk, "NVME-TEST");
@@ -101,11 +129,16 @@ int main(void) {
     assert(last_write_source == memory + 0x4000 && !nv->io_buf);
     assert(memcmp(image, memory + 0x4000, 8192) == 0);
 
+    assert(submit(nv, 2, 0, 8192, RAM_BASE + 0x8000, RAM_BASE + 0x9000) == 0);
+    assert(read_spans == 1 && dma_writes == 1 && dma_bytes == 8192 && !nv->io_buf);
+    assert(memcmp(image, memory + 0x8000, 8192) == 0);
+
     assert(submit(nv, 1, 0, 8192, RAM_BASE + 0x4000, RAM_BASE + 0x7000) == 0);
-    assert(last_write_source == nv->io_buf);
+    assert(write_spans == 2 && !nv->io_buf);
     assert(memcmp(image, memory + 0x4000, 4096) == 0);
     assert(memcmp(image + 4096, memory + 0x7000, 4096) == 0);
     assert(submit(nv, 2, 0, 8192, RAM_BASE + 0x8000, RAM_BASE + 0xa000) == 0);
+    assert(read_spans == 2 && dma_writes == 3 && dma_bytes == 16384);
     assert(memcmp(image, memory + 0x8000, 4096) == 0);
     assert(memcmp(image + 4096, memory + 0xa000, 4096) == 0);
 
@@ -113,10 +146,32 @@ int main(void) {
     memcpy(memory + 0x5000, prp_list, sizeof prp_list);
     memset(memory + 0xb000, 0x8a, 4096);
     assert(submit(nv, 1, 0, 12288, RAM_BASE + 0x4000, RAM_BASE + 0x5000) == 0);
-    assert(last_write_source == nv->io_buf);
+    assert(write_spans == 3 && !nv->io_buf);
     assert(memcmp(image, memory + 0x4000, 4096) == 0);
     assert(memcmp(image + 4096, memory + 0x7000, 4096) == 0);
     assert(memcmp(image + 8192, memory + 0xb000, 4096) == 0);
+
+    /* A list that begins on its final entry chains to a second list.
+       The first data span begins partway through a page. */
+    const uint64_t next_list = RAM_BASE + 0x3000;
+    const uint64_t read_list[] = {RAM_BASE + 0xc000, RAM_BASE + 0xe000, RAM_BASE + 0xf000};
+    memcpy(memory + 0x2ff8, &next_list, 8);
+    memcpy(memory + 0x3000, read_list, sizeof read_list);
+    assert(submit(nv, 2, 0, 12288, RAM_BASE + 0x8800, RAM_BASE + 0x2ff8) == 0);
+    assert(read_spans == 3 && dma_bytes == 28672);
+    assert(!memcmp(image, memory + 0x8800, 2048));
+    assert(!memcmp(image + 2048, memory + 0xc000, 4096));
+    assert(!memcmp(image + 6144, memory + 0xe000, 6144));
+
+    machine.watch_pa = RAM_BASE + 0x8010;
+    read_spans = 0;
+    assert(submit(nv, 2, 0, 512, RAM_BASE + 0x8000, 0) == 0);
+    assert(read_spans == 0 && !memcmp(image, memory + 0x8000, 512));
+    machine.watch_pa = 0;
+    code_pages[8] = 1;
+    assert(submit(nv, 2, 0, 512, RAM_BASE + 0x8000, 0) == 0);
+    assert(read_spans == 0 && !memcmp(image, memory + 0x8000, 512));
+    code_pages[8] = 0;
 
     unsigned before = writes;
     const unsigned zero_bytes = (128u << 10) + 512;
@@ -130,6 +185,6 @@ int main(void) {
     free(nv->io_buf);
     pthread_mutex_destroy(&nv->mu);
     free(nv);
-    puts("PASS: NVMe contiguous writes, scatter fallback, readback and batched zeroing");
+    puts("PASS: NVMe direct reads, chained PRPs, writes and batched zeroing");
     return 0;
 }

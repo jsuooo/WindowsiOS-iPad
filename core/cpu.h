@@ -126,15 +126,18 @@ typedef struct HvCpu {
     uint64_t asid0_ttbr0;    /* TTBR0 BADDR last bound to ASID 0 (guards ASID-less guests) */
     int asid0_used;          /* whether any user IJC entry filled under ASID 0 */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
-    /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
-       last user flush, so a context switch clears those instead of scanning all
-       three tables. More than HV_USER_FILLS means: scan. */
+    /* Distinct TLB slots filled since the last flush of the matching address
+       half. A context switch can clear the list instead of scanning all three
+       tables, even when the same slots were refilled many times. */
+#define HV_TLB_FILL_WORDS (HV_TLB_SIZE * 4 / 64)
 #define HV_USER_FILLS 2048
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;
+    uint64_t user_fill_bits[HV_TLB_FILL_WORDS];
 #define HV_KERNEL_FILLS 4096
     uint16_t kernel_fills[HV_KERNEL_FILLS];
     uint32_t nkernel_fills;
+    uint64_t kernel_fill_bits[HV_TLB_FILL_WORDS];
 #define HV_KTTBR_SLOTS 64
     struct { uint64_t ttbr1; uint16_t kgen; } kttbr_map[HV_KTTBR_SLOTS];
     uint32_t kttbr_next, kttbr_count;
@@ -160,6 +163,11 @@ typedef struct HvCpu {
     int halted;              /* SYSTEM_OFF / SYSTEM_RESET / guest panic: the machine stops */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+
+    /* Thread-local diagnostic history. icount also indexes the block ring. */
+    uint64_t recent[16];     /* pc | el */
+    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16];
+    uint32_t nelchg;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

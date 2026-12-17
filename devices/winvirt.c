@@ -96,10 +96,10 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline;
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
-    if (b->fb && b->fb->gpu) hv_virtio_gpu_poll_metal(b->fb->gpu);
     hv_xhci_poll(b->usb);
     if (b->hda) hv_hda_poll(b->hda);
     if (b->snd) hv_virtio_snd_poll(b->snd);
+    if (b->fb && b->fb->gpu) hv_virtio_gpu_poll_metal(b->fb->gpu);
     return deadline;
 }
 
@@ -209,7 +209,7 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     if (disk0) b->nvme0 = hv_nvme_create(m, b->pcie, disk0, "WIN11IOS01");
     b->usb = hv_xhci_create(m, b->pcie);
     b->hda = hv_hda_create(m, b->pcie);
-    if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, "WIN11INST");
+    if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, disk1->readonly ? "WIN11INST" : "WIN11GAMES");
     (void)enable_sound;
 
     m->tick = tick;

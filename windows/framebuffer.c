@@ -12,20 +12,31 @@ int win_frame_valid(const WinRamfb *f, uint64_t base, uint64_t size) {
     return offset <= size && bytes <= size - offset && offset <= SIZE_MAX && bytes <= SIZE_MAX - offset;
 }
 
-int win_frame_blit(const WinRamfb *f, const void *ram, uint64_t base, uint64_t size, void *dst,
-                   size_t capacity, size_t row_bytes) {
+int win_frame_blit_rect(const WinRamfb *f, WinFrameRect rect, const void *ram, uint64_t base,
+                        uint64_t size, void *dst, size_t capacity, size_t row_bytes) {
     if (!ram || !dst || !win_frame_valid(f, base, size))
         return 0;
-    size_t packed = (size_t)f->width * 4;
-    if (row_bytes < packed || row_bytes > SIZE_MAX / f->height || capacity < row_bytes * f->height)
+    if (!rect.width || !rect.height || rect.x >= f->width || rect.width > f->width - rect.x ||
+        rect.y >= f->height || rect.height > f->height - rect.y ||
+        row_bytes < (size_t)f->width * 4 || row_bytes > SIZE_MAX / f->height ||
+        capacity < row_bytes * f->height)
         return 0;
-    const uint8_t *src = (const uint8_t *)ram + (size_t)(f->addr - base);
-    /* A packed frame is common (800x600 GOP); one memcpy also avoids a call
-     * per row. Only active pixels are copied when either side has padding. */
+    size_t packed = (size_t)rect.width * 4;
+    size_t x = (size_t)rect.x * 4;
+    const uint8_t *src = (const uint8_t *)ram + (size_t)(f->addr - base) +
+                         (size_t)rect.y * f->stride + x;
+    uint8_t *target = (uint8_t *)dst + (size_t)rect.y * row_bytes + x;
     if (row_bytes == packed && f->stride == packed)
-        memcpy(dst, src, packed * f->height);
+        memcpy(target, src, packed * rect.height);
     else
-        for (uint32_t y = 0; y < f->height; y++)
-            memcpy((uint8_t *)dst + (size_t)y * row_bytes, src + (size_t)y * f->stride, packed);
+        for (uint32_t y = 0; y < rect.height; y++)
+            memcpy(target + (size_t)y * row_bytes, src + (size_t)y * f->stride, packed);
     return 1;
+}
+
+int win_frame_blit(const WinRamfb *f, const void *ram, uint64_t base, uint64_t size, void *dst,
+                   size_t capacity, size_t row_bytes) {
+    if (!f) return 0;
+    WinFrameRect full = {.width = f->width, .height = f->height};
+    return win_frame_blit_rect(f, full, ram, base, size, dst, capacity, row_bytes);
 }

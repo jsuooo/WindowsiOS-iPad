@@ -2,6 +2,7 @@
 #import "winios_bridge.h"
 
 #include "hvsparse.h"
+#include "guest_cpu.h"
 #include "share.h"
 #include "winios_jit.h"
 #include "winvm.h"
@@ -12,13 +13,17 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 static NSString *const kReadyToBoot = @"Ready to boot Windows";
 static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
 static NSString *const kGuestMemoryMB = @"winios.guestMemoryMB";
+static NSString *const kGuestCPUCount = @"winios.guestCPUCount";
 static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
+static NSString *const kGameDisk = @"windows-games.img";
+static NSString *const kGameArchive = @"windows-games.hvsparse";
 static const NSInteger kDefaultGuestMemoryMB = 4096;
 static const NSInteger kMinimumGuestMemoryMB = 2048;
 
@@ -34,6 +39,8 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     BOOL _reportedMissingBootFiles;
     double _unpackProgress;
     dispatch_queue_t _diagQueue;
+    dispatch_queue_t _checkpointQueue;
+    atomic_bool _checkpointPending;
     dispatch_source_t _diagTimer;
     CFAbsoluteTime _bootStartTime;
     uint64_t _configuredRamMB;
@@ -44,6 +51,9 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     uint64_t _lastMachTicks;
     uint64_t _lastWfiTicks;
     double _lastWfiIdlePct;
+    uint64_t _lastReportedFrames;
+    double _lastReportedUptime;
+    uint64_t _gameDiskBytes;
 
     os_unfair_lock _metricsLock;
     CGSize _screenSizePts;
@@ -57,6 +67,7 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
 - (NSArray<NSString *> *)missingBootFilesInDirectory:(NSString *)dir;
 - (void)reportBootStatus:(NSString *)status;
 - (void)finishStartingVMWithLayer:(nullable CAMetalLayer *)initialLayer;
+- (void)unpackDisk:(NSString *)archive to:(NSString *)disk inDirectory:(NSString *)dir;
 - (void)startDiagTimer;
 - (void)stopDiagTimer;
 @end
@@ -91,6 +102,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 + (NSInteger)minimumGuestMemoryMB { return kMinimumGuestMemoryMB; }
 + (NSInteger)maximumGuestMemoryMB { return WIN_RAM_MAX_MIB; }
++ (NSInteger)maximumGuestCPUCount { return win_cpu_limit(NSProcessInfo.processInfo.activeProcessorCount); }
 
 + (WinIOSBridge *)shared {
     static dispatch_once_t onceToken;
@@ -114,6 +126,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         hv_share_set_url_handler_enabled(safariDefault ? 1 : 0);
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _diagQueue = dispatch_queue_create("me.ammaar.windowsios.diag", attr);
+        _checkpointQueue = dispatch_queue_create("me.ammaar.windowsios.checkpoint", attr);
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationWillTerminateNotification object:nil];
@@ -358,7 +371,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         [self reportBootStatus:@"Saving the Windows 11 disk…"];
     } else {
         // Keep frequent progress updates in memory while APFS writes the disk image.
-        self.bootStatus = [NSString stringWithFormat:@"Unpacking Windows 11 disk (%d%%)…", (int)(frac * 100.0)];
+        self.bootStatus = [NSString stringWithFormat:@"Preparing virtual disk (%d%%)…", (int)(frac * 100.0)];
         [self notifyChanged];
     }
 }
@@ -395,6 +408,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (void)setGuestMemoryMode:(WinIOSGuestMemoryMode)mode {
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kGuestMemoryMode];
+}
+
+- (NSInteger)guestCPUCount {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:kGuestCPUCount];
+    return win_cpu_count(value, NSProcessInfo.processInfo.activeProcessorCount);
+}
+
+- (void)setGuestCPUCount:(NSInteger)value {
+    if (value < WIN_CPU_MIN || value > WinIOSBridge.maximumGuestCPUCount) return;
+    [[NSUserDefaults standardUserDefaults] setInteger:value forKey:kGuestCPUCount];
 }
 
 - (NSInteger)guestMemoryMB {
@@ -438,40 +461,46 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 
     if (![self hasRawDiskImageAt:dir]) {
-        _unpacking = YES;
-        _unpackProgress = 0.0;
-        [self reportBootStatus:@"Unpacking Windows 11 disk…"];
-
-        NSString *src = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
-        NSString *dst = [dir stringByAppendingPathComponent:@"windows11.img"];
-        NSString *tmpDst = [dir stringByAppendingPathComponent:@"windows11.img.unpacking"];
-
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            unlink(tmpDst.fileSystemRepresentation);
-            UnpackCtx ctx = {.bridge = self, .lastUpdate = 0};
-            int rc = hv_sparse_unpack(src.fileSystemRepresentation, tmpDst.fileSystemRepresentation, unpack_progress_cb, &ctx);
-            NSString *error = nil;
-            if (rc != 0 || !regularFileAtPath(tmpDst, 64ull << 20)) {
-                error = @"Could not unpack windows11.hvsparse. Check that the file finished copying and that the device has free storage.";
-            } else if (rename(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
-                error = [NSString stringWithFormat:@"Could not save windows11.img (%s).", strerror(errno)];
-            }
-            if (error) unlink(tmpDst.fileSystemRepresentation);
-            else unlink(src.fileSystemRepresentation);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self->_unpacking = NO;
-                if (error) {
-                    [self reportBootStatus:error];
-                } else {
-                    self->_unpackProgress = 1.0;
-                    [self startConfiguredVMInDirectory:dir];
-                }
-            });
-        });
+        [self unpackDisk:@"windows11.hvsparse" to:@"windows11.img" inDirectory:dir];
+        return;
+    }
+    NSFileManager *files = [NSFileManager defaultManager];
+    if (![files fileExistsAtPath:[dir stringByAppendingPathComponent:kGameDisk]] &&
+        regularFileAtPath([dir stringByAppendingPathComponent:kGameArchive], 32)) {
+        [self unpackDisk:kGameArchive to:kGameDisk inDirectory:dir];
         return;
     }
 
     [self startConfiguredVMInDirectory:dir];
+}
+
+- (void)unpackDisk:(NSString *)archive to:(NSString *)disk inDirectory:(NSString *)dir {
+    _unpacking = YES;
+    _unpackProgress = 0.0;
+    [self reportBootStatus:[NSString stringWithFormat:@"Preparing %@…", disk]];
+    NSString *src = [dir stringByAppendingPathComponent:archive];
+    NSString *dst = [dir stringByAppendingPathComponent:disk];
+    NSString *tmpDst = [dst stringByAppendingString:@".unpacking"];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        unlink(tmpDst.fileSystemRepresentation);
+        UnpackCtx ctx = {.bridge = self, .lastUpdate = 0};
+        int rc = hv_sparse_unpack(src.fileSystemRepresentation, tmpDst.fileSystemRepresentation,
+                                  unpack_progress_cb, &ctx);
+        NSString *error = nil;
+        if (rc != 0 || !regularFileAtPath(tmpDst, 64ull << 20)) {
+            error = [NSString stringWithFormat:@"Could not unpack %@. Check the copy and iPad storage.", archive];
+        } else if (renamex_np(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation, RENAME_EXCL) != 0) {
+            error = [NSString stringWithFormat:@"Could not save %@ (%s).", disk, strerror(errno)];
+        }
+        if (error) unlink(tmpDst.fileSystemRepresentation);
+        else unlink(src.fileSystemRepresentation);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_unpacking = NO;
+            if (error) [self reportBootStatus:error];
+            else [self prepareAndStartWithLayer:self->_pendingLayer];
+        });
+    });
 }
 
 - (void)startConfiguredVMInDirectory:(NSString *)dir {
@@ -515,12 +544,19 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *codePath = [dir stringByAppendingPathComponent:@"code.fd"];
     NSString *varsPath = [dir stringByAppendingPathComponent:@"vars.fd"];
     NSString *diskPath = [dir stringByAppendingPathComponent:@"windows11.img"];
+    NSString *gameDiskPath = [dir stringByAppendingPathComponent:kGameDisk];
+    _gameDiskBytes = 0;
+    if (regularFileAtPath(gameDiskPath, 64ull << 20)) {
+        _gameDiskBytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:gameDiskPath error:nil] fileSize];
+    } else {
+        gameDiskPath = nil;
+    }
     NSString *ramDirectory = isPad ? NSTemporaryDirectory() : nil;
     NSString *frameworks = self.direct3DEnabled && self.direct3DRuntimeInstalled ?
         NSBundle.mainBundle.privateFrameworksPath : nil;
 
     _configuredRamMB = ramMB;
-    _configuredCPUs = 4;
+    _configuredCPUs = isPad ? (int)self.guestCPUCount : WIN_CPU_DEFAULT;
     const int cpuCount = _configuredCPUs;
     CAMetalLayer *initialLayer = _pendingLayer;
     hv_winvm_set_display_layer((__bridge void *)initialLayer);
@@ -532,6 +568,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             .code_fd = codePath.fileSystemRepresentation,
             .vars_fd = varsPath.fileSystemRepresentation,
             .disk0 = diskPath.fileSystemRepresentation,
+            .disk1 = gameDiskPath.fileSystemRepresentation,
             .share_dir = sharedDir.fileSystemRepresentation,
             .share_sock = shareSock.fileSystemRepresentation,
             .ncpus = cpuCount,
@@ -545,6 +582,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             .available_mem_bytes = available,
             .ram_mode = ramMode,
             .gpu_frameworks = frameworks.fileSystemRepresentation,
+            .disk1_writable = 1,
         };
         char details[512] = {0};
         BOOL created = hv_winvm_create(&cfg, details, sizeof details) == 0;
@@ -570,6 +608,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastMachTicks = mach_absolute_time();
     _lastWfiTicks = 0;
     _lastWfiIdlePct = 0.0;
+    _lastReportedFrames = 0;
+    _lastReportedUptime = 0.0;
     NSString *ramSource = hv_winvm_uses_storage_ram() ? @"storage-backed RAM" : @"RAM";
     NSString *graphics = hv_winvm_metal_gpu_ready() ? @"VirtIO GPU / DXMT" : @"Metal framebuffer";
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
@@ -609,8 +649,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _diagTickCount++;
     [self writeDiagnosticsSnapshot];
     if (_vmRunning) {
-        if ((_diagTickCount % 4u) == 0u) {
-            hv_winvm_flush_disks();
+        if ((_diagTickCount % 4u) == 0u && !atomic_exchange(&_checkpointPending, true)) {
+            dispatch_async(_checkpointQueue, ^{
+                hv_winvm_flush_disks();
+                atomic_store(&self->_checkpointPending, false);
+            });
         }
         double uptime = CFAbsoluteTimeGetCurrent() - _bootStartTime;
         BOOL forceScreenshot = getenv("WINIOS_ALWAYS_SCREENSHOT") != NULL;
@@ -636,6 +679,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     CGSize framebuffer = self.framebufferSize;
     uint32_t w = (uint32_t)framebuffer.width, h = (uint32_t)framebuffer.height;
     uint64_t frames = [self presentedFrames];
+    double presentRate = running && uptime > _lastReportedUptime &&
+                         frames >= _lastReportedFrames ?
+                         (double)(frames - _lastReportedFrames) / (uptime - _lastReportedUptime) : 0;
+    _lastReportedUptime = uptime;
+    _lastReportedFrames = frames;
 
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
@@ -648,8 +696,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         if (sampled > 0) {
             gpuSnapshot = [NSString stringWithFormat:
                 @"gpu_device_status: 0x%02x\ngpu_control_requests: %llu\n"
-                @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n",
-                gpu.device_status, (unsigned long long)gpu.control_requests, gpu.last_command, gpu.pending_fences];
+                @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n"
+                @"gpu_control_errors: %llu\ngpu_last_failed_command: 0x%04x\ngpu_last_error: 0x%04x\n"
+                @"gpu_scanout: %u\ngpu_scanout_ready: %d\ngpu_scanout_revision: %llu\n"
+                @"gpu_guest_driver_ready: %@\n",
+                gpu.device_status, (unsigned long long)gpu.control_requests, gpu.last_command, gpu.pending_fences,
+                (unsigned long long)gpu.control_errors, gpu.last_failed_command, gpu.last_error,
+                gpu.scanout, gpu.scanout_ready, (unsigned long long)gpu.scanout_revision,
+                (gpu.device_status & 4) ? @"true" : @"false"];
         } else if (sampled < 0) {
             gpuSnapshot = @"gpu_stats: device busy\n";
         }
@@ -690,6 +744,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"wfi_idle_pct: %.1f\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
+        @"display_present_rate_hz: %.1f\n"
+        @"game_disk_bytes: %llu\n"
         @"%@"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
@@ -713,6 +769,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         wfiIdlePct,
         w, h,
         frames,
+        presentRate,
+        _gameDiskBytes,
         gpuSnapshot,
         kbdReady,
         tabReady,

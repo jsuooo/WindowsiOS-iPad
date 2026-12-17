@@ -13,6 +13,11 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
     var onRightClickConsumed: (() -> Void)?
     var onThreeFingerTap: (() -> Void)?
     var onControlsShortcut: (() -> Void)?
+    var nativeDisplayResolution = false {
+        didSet {
+            if oldValue != nativeDisplayResolution { updateDrawableScale() }
+        }
+    }
     var hardwareInputEnabled = false {
         didSet {
             if oldValue != hardwareInputEnabled { updateHardwareInput() }
@@ -124,11 +129,16 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
 
     private func updateDrawableScale() {
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        contentScaleFactor = scale
-        metalLayer.contentsScale = scale
-        let w = max(1.0, bounds.width * scale)
-        let h = max(1.0, bounds.height * scale)
-        metalLayer.drawableSize = CGSize(width: w, height: h)
+        let longestSide = max(bounds.width, bounds.height)
+        let useCappedResolution = UIDevice.current.userInterfaceIdiom == .pad &&
+                                  !nativeDisplayResolution && longestSide > 0
+        let drawableScale = useCappedResolution ? min(scale, 1920 / longestSide) : scale
+        contentScaleFactor = drawableScale
+        metalLayer.contentsScale = drawableScale
+        let w = max(1.0, (bounds.width * drawableScale).rounded(.down))
+        let h = max(1.0, (bounds.height * drawableScale).rounded(.down))
+        let drawableSize = CGSize(width: w, height: h)
+        if metalLayer.drawableSize != drawableSize { metalLayer.drawableSize = drawableSize }
         if let winBounds = window?.bounds.size, winBounds.width > 0 {
             WinIOSBridge.shared.updateScreenSize(winBounds, scale: scale)
         }
@@ -366,6 +376,7 @@ struct MetalDisplayView: UIViewRepresentable {
     @Binding var rightClickArmed: Bool
     @Binding var keyboardVisible: Bool
     var hardwareInputEnabled: Bool
+    var nativeDisplayResolution: Bool
     var onControlsShortcut: () -> Void = {}
     var onThreeFingerTap: () -> Void
 
@@ -383,6 +394,7 @@ struct MetalDisplayView: UIViewRepresentable {
         uiView.rightClickArmed = rightClickArmed
         uiView.onThreeFingerTap = onThreeFingerTap
         uiView.onControlsShortcut = onControlsShortcut
+        uiView.nativeDisplayResolution = nativeDisplayResolution
         uiView.hardwareInputEnabled = hardwareInputEnabled
         uiView.setSoftwareKeyboardVisible(hardwareInputEnabled && keyboardVisible)
     }

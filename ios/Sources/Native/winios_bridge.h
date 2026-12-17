@@ -18,6 +18,8 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (class, nonatomic, readonly) WinIOSBridge *shared;
 @property (class, nonatomic, readonly) NSInteger minimumGuestMemoryMB;
 @property (class, nonatomic, readonly) NSInteger maximumGuestMemoryMB;
+@property (class, nonatomic, readonly) NSInteger maximumGuestCPUCount;
+@property (nonatomic, assign) NSInteger guestCPUCount;
 
 @property (nonatomic, readonly) BOOL isJITLive;
 @property (nonatomic, readonly) BOOL isDebuggerAttached;

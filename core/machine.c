@@ -16,7 +16,7 @@ extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
 
-static int init_rest(HvMachine *m);
+static int init_rest(HvMachine *m, int cpu_capacity);
 
 int hv_knob[HV_K_COUNT];
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK"};
@@ -41,17 +41,19 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
 int hv_machine_init(HvMachine *m, size_t jit_bytes) {
     memset(m, 0, sizeof *m);
     if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
-    return init_rest(m);
+    return init_rest(m, HV_MAX_CPUS);
 }
 
-int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
+int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes, int cpu_capacity) {
     knobs_init();
     memset(m, 0, sizeof *m);
+    if (cpu_capacity < 1 || cpu_capacity > HV_MAX_CPUS) return -1;
     if (hv_jit_region_attach(&m->jit, rx, rw, jit_bytes) != 0) return -1;
-    return init_rest(m);
+    return init_rest(m, cpu_capacity);
 }
 
-static int init_rest(HvMachine *m) {
+static int init_rest(HvMachine *m, int cpu_capacity) {
+    m->cpu_capacity = cpu_capacity;
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
@@ -86,7 +88,7 @@ static int init_rest(HvMachine *m) {
     pthread_mutex_init(&m->tr_mu, NULL);
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
-    for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
+    for (int i = 0; i < cpu_capacity; i++) {
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
@@ -261,7 +263,7 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
-        free(m->ram[i].whint);
+        for (int c = 0; c < m->cpu_capacity; c++) free(m->ram[i].whint[c]);
     }
     free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
@@ -296,8 +298,12 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
-    r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
-    return r->code_pages && r->page_gen && r->whint ? 0 : -1;
+    if (!r->code_pages || !r->page_gen) return -1;
+    for (int c = 0; c < m->cpu_capacity; c++) {
+        r->whint[c] = calloc(pages, sizeof *r->whint[c]);
+        if (!r->whint[c]) return -1;
+    }
+    return 0;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -458,6 +464,7 @@ void hv_cpu_reset(HvCpu *cpu, HvMachine *m) {
 }
 
 void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
+    if (index >= (uint32_t)m->cpu_capacity) abort();
     /* Everything but m and pc_state: other CPUs' TLBIs read those of a CPU
        being started (PSCI CPU_ON) at any time. */
     _Static_assert(offsetof(HvCpu, m) < offsetof(HvCpu, pc_state), "HvCpu layout");
@@ -485,7 +492,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
     hv_ret_clear(cpu);
-    cpu->next_cid = 1;
+    /* Start a new id space, including the page set kept across warm resets. */
+    cpu->next_cid = 0;
     cpu->kernel_gen = 1;
     cpu->ijc_salt[1] = 1ull << 48; /* tags of an all-zero table never match */
     hv_ijc_switch(cpu);

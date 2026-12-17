@@ -2,6 +2,7 @@
 #define HENGEVM_DISK_H
 
 #include <stdint.h>
+#include <sys/uio.h>
 
 /* A raw disk image file, optionally starting `offset` bytes in (QEMU's vmapple
    notes say the first 16 KB of auxiliary.bin is metadata the guest never sees). */
@@ -16,7 +17,11 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly);
 void hv_disk_close(HvDisk *d);
 /* Return 0, or -1 on an I/O error or an access past the end. */
 int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len);
+/* Borrow the spans for one positional read, restoring descriptors after any short read. */
+int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count);
 int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len);
+/* Borrow the spans for one positional write, restoring descriptors after a short write. */
+int hv_disk_writev(HvDisk *d, uint64_t off, struct iovec *spans, int count);
 int hv_disk_flush(HvDisk *d);
 int hv_disk_sync(HvDisk *d);
 
